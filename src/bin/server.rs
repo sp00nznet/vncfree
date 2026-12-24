@@ -889,7 +889,12 @@ mod win {
 /// compose on the way out, so a client wanting different shifts still works.
 #[derive(Clone, Copy, Debug)]
 struct PixFmt {
+    /// 1, 2 or 4 on the wire. Small clients ask for 16-bit colour to halve the traffic.
+    bytes: usize,
     big_endian: bool,
+    rmax: u32,
+    gmax: u32,
+    bmax: u32,
     rshift: u32,
     gshift: u32,
     bshift: u32,
@@ -898,7 +903,11 @@ struct PixFmt {
 impl Default for PixFmt {
     fn default() -> PixFmt {
         PixFmt {
+            bytes: 4,
             big_endian: false,
+            rmax: 255,
+            gmax: 255,
+            bmax: 255,
             rshift: 16,
             gshift: 8,
             bshift: 0,
@@ -909,43 +918,81 @@ impl Default for PixFmt {
 impl PixFmt {
     fn parse(f: &[u8]) -> Res<PixFmt> {
         let (bpp, truecolour) = (f[0], f[3]);
-        if bpp != 32 || truecolour == 0 {
+        if !matches!(bpp, 8 | 16 | 32) || truecolour == 0 {
             return Err(format!(
                 "client asked for {bpp}bpp truecolour={truecolour}; vncfree-server only \
-                 serves 32bpp true colour"
+                 serves 8, 16 and 32bpp true colour"
             )
             .into());
         }
-        Ok(PixFmt {
+        let max = |i: usize| u16::from_be_bytes([f[i], f[i + 1]]) as u32;
+        let fmt = PixFmt {
+            bytes: bpp as usize / 8,
             big_endian: f[2] != 0,
+            rmax: max(4),
+            gmax: max(6),
+            bmax: max(8),
             rshift: f[10] as u32,
             gshift: f[11] as u32,
             bshift: f[12] as u32,
-        })
+        };
+        // These come off the network: a colour that does not fit the pixel would shift
+        // past the end of it.
+        for (max, shift) in [
+            (fmt.rmax, fmt.rshift),
+            (fmt.gmax, fmt.gshift),
+            (fmt.bmax, fmt.bshift),
+        ] {
+            if shift >= bpp as u32 || (max as u64) << shift >= 1u64 << bpp {
+                return Err(format!(
+                    "client asked for a colour of 0..{max} shifted by {shift}, which \
+                     does not fit in {bpp} bits"
+                )
+                .into());
+            }
+        }
+        Ok(fmt)
     }
 
-    fn pixel(&self, p: u32) -> [u8; 4] {
-        let v = ((p >> 16) & 255) << self.rshift
-            | ((p >> 8) & 255) << self.gshift
-            | (p & 255) << self.bshift;
-        if self.big_endian {
-            v.to_be_bytes()
+    fn value(&self, p: u32) -> u32 {
+        let scale = |c: u32, max: u32| ((c & 255) * max + 127) / 255;
+        scale(p >> 16, self.rmax) << self.rshift
+            | scale(p >> 8, self.gmax) << self.gshift
+            | scale(p, self.bmax) << self.bshift
+    }
+
+    /// One pixel as the client wants it, onto the end of `out`.
+    fn put(&self, p: u32, out: &mut Vec<u8>) {
+        let v = self.value(p);
+        let b = if self.big_endian {
+            (v << (32 - 8 * self.bytes)).to_be_bytes()
         } else {
             v.to_le_bytes()
-        }
+        };
+        out.extend_from_slice(&b[..self.bytes]);
     }
 
     /// A ZRLE "compressed pixel": the same pixel minus its unused byte. This is only
-    /// legal when all the colour fits in the low three bytes, which it does for any
-    /// shift of 16 or less. A client using an exotic layout gets Raw instead.
+    /// legal when all the colour fits in the low three bytes of four. A client using
+    /// an exotic layout gets Raw instead.
+    // ponytail: so does an 8 or 16-bit one. Its CPIXEL is just its pixel, but the tile
+    // encoder costs and writes three bytes a colour; teach it `bytes` when a 16-bit
+    // client that speaks ZRLE turns up.
     fn cpixel(&self, p: u32) -> Option<[u8; 3]> {
-        if self.rshift > 16 || self.gshift > 16 || self.bshift > 16 {
+        let high = |max: u32, shift: u32| (max as u64) << shift >= 1 << 24;
+        if self.bytes != 4
+            || high(self.rmax, self.rshift)
+            || high(self.gmax, self.gshift)
+            || high(self.bmax, self.bshift)
+        {
             return None;
         }
-        let b = self.pixel(p);
+        let v = self.value(p);
         Some(if self.big_endian {
+            let b = v.to_be_bytes();
             [b[1], b[2], b[3]]
         } else {
+            let b = v.to_le_bytes();
             [b[0], b[1], b[2]]
         })
     }
@@ -980,6 +1027,43 @@ fn clip(
     let x1 = ((x + w).max(0) as usize).min(sw);
     let y1 = ((y + h).max(0) as usize).min(sh);
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// What of `parts` lies in the region the client asked about, `(x, y, w, h)`.
+///
+/// A client showing a corner of a big desktop - a phone, a handheld - has nowhere to put
+/// the rest, and on its link the rest is most of the wait.
+///
+/// Moves survive only if every one of them stays inside. They are applied in order, each
+/// reading what the last one left, so turning just some of them into finished pixels
+/// would have the others copy from a picture that is already ahead of them.
+fn within(parts: Vec<Part>, area: (usize, usize, usize, usize)) -> Vec<Part> {
+    let (ax, ay, aw, ah) = area;
+    let holds = |x: usize, y: usize, w: usize, h: usize| {
+        x >= ax && y >= ay && x + w <= ax + aw && y + h <= ay + ah
+    };
+    let moves = parts.iter().all(|p| match *p {
+        Part::Copy { x, y, w, h, sx, sy } => holds(x, y, w, h) && holds(sx, sy, w, h),
+        _ => true,
+    });
+    parts
+        .into_iter()
+        .filter_map(|p| match p {
+            Part::Copy { .. } if moves => Some(p),
+            Part::Copy { x, y, w, h, .. } | Part::Pixels { x, y, w, h } => {
+                let (x0, y0) = (x.max(ax), y.max(ay));
+                let (x1, y1) = ((x + w).min(ax + aw), (y + h).min(ay + ah));
+                (x1 > x0 && y1 > y0).then(|| Part::Pixels {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                })
+            }
+            // Not regions of the picture.
+            other => Some(other),
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -1408,7 +1492,7 @@ fn update(z: Option<&mut Compress>, s: &Screen, parts: &[Part], fmt: &PixFmt) ->
             Part::Cursor(ref c) => {
                 out.extend_from_slice(&(-239i32).to_be_bytes());
                 for p in &c.px {
-                    out.extend_from_slice(&fmt.pixel(*p));
+                    fmt.put(*p, &mut out);
                 }
                 out.extend_from_slice(&c.mask);
             }
@@ -1435,7 +1519,7 @@ fn update(z: Option<&mut Compress>, s: &Screen, parts: &[Part], fmt: &PixFmt) ->
                     out.extend_from_slice(&0i32.to_be_bytes()); // Raw
                     for row in y..y + h {
                         for col in x..x + w {
-                            out.extend_from_slice(&fmt.pixel(s.px[row * s.w + col]));
+                            fmt.put(s.px[row * s.w + col], &mut out);
                         }
                     }
                 }
@@ -1462,6 +1546,8 @@ struct Shared {
     /// every client to one frame a second.
     wants: Mutex<bool>,
     wake: std::sync::Condvar,
+    /// The region that request named, x, y, w, h.
+    area: Mutex<(u16, u16, u16, u16)>,
     /// The client's copy of the screen is valid, so only changes need to go out.
     incremental: AtomicBool,
     /// The client listed ZRLE in SetEncodings. Sending an encoding a client never
@@ -1584,7 +1670,7 @@ fn run() -> Res<()> {
 
     let listener =
         TcpListener::bind(&bind).map_err(|e| format!("could not listen on {bind}: {e}"))?;
-    let ((ox, oy, w, h), _) = win::share_region(None, &win::monitors());
+    let ((_, _, w, h), _) = win::share_region(None, &win::monitors());
     println!("vncfree-server listening on {bind}, sharing {w}x{h}");
     match &me {
         Some(me) => {
@@ -1622,7 +1708,7 @@ fn run() -> Res<()> {
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         std::thread::spawn(move || {
             println!("client connected: {peer}");
-            match serve(stream, &password, me.as_deref(), &guard, ip, ox, oy, w, h) {
+            match serve(stream, &password, me.as_deref(), &guard, ip) {
                 Ok(()) => println!("client {peer} disconnected"),
                 Err(e) => println!("client {peer} finished: {e}"),
             }
@@ -1631,17 +1717,12 @@ fn run() -> Res<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn serve(
     mut tcp: TcpStream,
     password: &str,
     me: Option<&vncfree::wire::Identity>,
     guard: &Guard,
     peer: std::net::IpAddr,
-    ox: i32,
-    oy: i32,
-    w: usize,
-    h: usize,
 ) -> Res<()> {
     tcp.set_nodelay(true)?;
 
@@ -1698,7 +1779,10 @@ fn serve(
     } else {
         let mut offer = vec![2u8]; // 2 = VNC auth, unencrypted
         if tls_mode != TlsMode::Off {
-            offer.insert(0, 19); // 19 = VeNCrypt
+            // VeNCrypt goes second. libvncclient (Remmina and friends) takes the first
+            // type it knows, then hangs up on our self-signed certificate. TigerVNC and
+            // our own client pick by their own preference and still choose TLS.
+            offer.push(19); // 19 = VeNCrypt
         }
         if tls_mode == TlsMode::Require {
             offer.retain(|&t| t == 19);
@@ -1707,7 +1791,9 @@ fn serve(
         tcp.write_all(&offer)?;
         match u8r(&mut tcp)? {
             19 if tls_mode != TlsMode::Off => encrypted = true,
-            2 if tls_mode != TlsMode::Require => {}
+            2 if tls_mode != TlsMode::Require => {
+                println!("{peer} chose plain VNC auth: this session is not encrypted")
+            }
             other => {
                 return refuse(
                     &mut tcp,
@@ -1763,6 +1849,10 @@ fn serve(
 
     // --- init ---
     let _shared_flag = u8r(&mut r)?;
+    // Measured for each client, not once at startup: the desktop changes size when
+    // somebody takes the session over with Remote Desktop, and a client told the old
+    // size can only be thrown out again.
+    let ((ox, oy, w, h), _) = win::share_region(None, &win::monitors());
     let name = format!("{} (vncfree)", hostname());
     let mut init = Vec::new();
     init.extend_from_slice(&(w as u16).to_be_bytes());
@@ -1777,6 +1867,7 @@ fn serve(
         fmt: Mutex::new(PixFmt::default()),
         wants: Mutex::new(false),
         wake: std::sync::Condvar::new(),
+        area: Mutex::new((0, 0, w as u16, h as u16)),
         continuous: AtomicBool::new(false),
         cursor: AtomicBool::new(false),
         monitors: AtomicBool::new(false),
@@ -1798,6 +1889,9 @@ fn serve(
             }
         }
         sender.stop();
+        // The reader is still waiting on the socket. Without this it waits forever, and
+        // so does the client, on a session that has nobody left to send anything.
+        sender.out.lock().unwrap().shutdown();
     });
 
     let result = read_client(&mut r, &shared);
@@ -2090,16 +2184,15 @@ fn read_client(tcp: &mut impl Read, shared: &Arc<Shared>) -> Res<()> {
             }
             3 => {
                 let incremental = u8r(tcp)? != 0;
-                blob(tcp, 8)?; // x, y, w, h - we always answer for the whole screen
+                *shared.area.lock().unwrap() = (u16r(tcp)?, u16r(tcp)?, u16r(tcp)?, u16r(tcp)?);
                 if !incremental {
                     shared.incremental.store(false, Ordering::Relaxed);
                 }
                 shared.asked();
             }
             150 => {
-                // EnableContinuousUpdates: a flag, then the region. We always answer
-                // for the whole screen, so the region is read and discarded like the
-                // one on an ordinary update request.
+                // EnableContinuousUpdates: a flag, then the region. These always cover
+                // the whole screen, so the region is read and discarded.
                 let on = u8r(tcp)? != 0;
                 blob(tcp, 8)?;
                 shared.continuous.store(on, Ordering::Relaxed);
@@ -2166,6 +2259,8 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
     let mut cur = Screen::new(w, h);
     let mut prev = Screen::new(w, h);
     let mut first = true;
+    // The region the client's copy is good for: nothing outside it was ever sent.
+    let mut sent = (0, 0, w, h);
     // The HCURSOR the client was last told about. Windows reuses the handle for the
     // same cursor, so this is the whole change detector.
     let mut last_cursor: Option<isize> = None;
@@ -2269,7 +2364,18 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
             resized = true;
         }
 
-        let full = first || resized || !shared.incremental.load(Ordering::Relaxed);
+        // Continuous updates cover everything, and so does the first picture at a new
+        // size, whose request was made in terms of the old one.
+        let (x, y, aw, ah) = *shared.area.lock().unwrap();
+        let area = clip(x as i32, y as i32, aw as i32, ah as i32, w, h)
+            .filter(|_| !continuous && !resized)
+            .unwrap_or((0, 0, w, h));
+        // Taken now, like the request itself: one that arrives while this frame is going
+        // out has to survive it.
+        let fresh = !shared.incremental.swap(true, Ordering::Relaxed);
+        // ponytail: any other region starts over, even one inside the last. A client that
+        // pans asks for a full one anyway.
+        let full = first || resized || area != sent || fresh;
         // A client that draws the pointer itself gets a picture without one in it.
         let local_cursor = shared.cursor.load(Ordering::Relaxed);
 
@@ -2455,6 +2561,10 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
             );
         }
 
+        if area != (0, 0, w, h) {
+            parts = within(parts, area);
+        }
+
         // A new pointer shape is worth an update on its own, even on a still screen.
         parts.extend(cursor_part);
         parts.extend(monitors_part);
@@ -2462,6 +2572,11 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
         if parts.is_empty() {
             // An incremental request stays outstanding until something actually
             // changes; answering with zero rectangles would spin the client.
+            if area != (0, 0, w, h) {
+                // Something did change, outside the region. Left alone, every later
+                // frame would find it again.
+                prev.px.copy_from_slice(&cur.px);
+            }
             if !continuous {
                 shared.asked();
             }
@@ -2524,7 +2639,7 @@ fn send_frames(shared: &Arc<Shared>, ox: i32, oy: i32, w: usize, h: usize) -> Re
 
         prev.px.copy_from_slice(&cur.px);
         first = false;
-        shared.incremental.store(true, Ordering::Relaxed);
+        sent = area;
     }
     Ok(())
 }
@@ -2674,30 +2789,100 @@ mod tests {
     #[test]
     fn pixels_are_composed_using_the_clients_shifts() {
         let bgr = PixFmt::default(); // shifts 16/8/0, little-endian
-        assert_eq!(bgr.pixel(0x00AA_BBCC), [0xCC, 0xBB, 0xAA, 0]);
+        assert_eq!(wire(&bgr, 0x00AA_BBCC), [0xCC, 0xBB, 0xAA, 0]);
 
         let swapped = PixFmt {
-            big_endian: false,
             rshift: 0,
             gshift: 8,
             bshift: 16,
+            ..PixFmt::default()
         };
-        assert_eq!(swapped.pixel(0x00AA_BBCC), [0xAA, 0xBB, 0xCC, 0]);
+        assert_eq!(wire(&swapped, 0x00AA_BBCC), [0xAA, 0xBB, 0xCC, 0]);
 
         let be = PixFmt {
             big_endian: true,
             ..PixFmt::default()
         };
-        assert_eq!(be.pixel(0x00AA_BBCC), [0, 0xAA, 0xBB, 0xCC]);
+        assert_eq!(wire(&be, 0x00AA_BBCC), [0, 0xAA, 0xBB, 0xCC]);
+    }
+
+    fn wire(f: &PixFmt, p: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        f.put(p, &mut out);
+        out
+    }
+
+    /// bpp, depth, big-endian, true colour, the three maxima, the three shifts, padding.
+    const RGB565: [u8; 16] = [16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0];
+
+    #[test]
+    fn a_16_bit_client_gets_two_bytes_a_pixel() {
+        let le = PixFmt::parse(&RGB565).unwrap();
+        assert_eq!(wire(&le, 0x00FF_FFFF), [0xFF, 0xFF]);
+        assert_eq!(wire(&le, 0x00FF_0000), [0x00, 0xF8]);
+        assert_eq!(wire(&le, 0x0000_FF00), [0xE0, 0x07]);
+        assert_eq!(wire(&le, 0x0000_00FF), [0x1F, 0x00]);
+        assert_eq!(le.cpixel(0), None, "Raw, even if it lists ZRLE");
+
+        let mut f = RGB565;
+        f[2] = 1;
+        assert_eq!(wire(&PixFmt::parse(&f).unwrap(), 0x00FF_0000), [0xF8, 0x00]);
+
+        // BGR233, the usual 8-bit true colour.
+        let f = [8, 8, 0, 1, 0, 7, 0, 7, 0, 3, 0, 3, 6, 0, 0, 0];
+        let small = PixFmt::parse(&f).unwrap();
+        assert_eq!(wire(&small, 0x00FF_0000), [0x07]);
+        assert_eq!(wire(&small, 0x0000_00FF), [0xC0]);
     }
 
     #[test]
-    fn a_non_32bpp_client_is_refused_with_a_clear_message() {
-        let mut f = PIXEL_FORMAT;
-        f[0] = 16; // bits-per-pixel
-        let e = PixFmt::parse(&f).unwrap_err().to_string();
-        assert!(e.contains("32bpp"), "{e}");
+    fn a_format_that_cannot_be_served_is_refused_with_a_clear_message() {
         assert!(PixFmt::parse(&PIXEL_FORMAT).is_ok());
+        let refused = |at: usize, v: u8| {
+            let mut f = RGB565;
+            f[at] = v;
+            PixFmt::parse(&f).unwrap_err().to_string()
+        };
+        assert!(refused(0, 24).contains("24bpp"));
+        assert!(refused(3, 0).contains("truecolour=0")); // a colour map
+        assert!(refused(10, 12).contains("does not fit")); // red off the top
+        assert!(refused(10, 200).contains("does not fit")); // far off it
+    }
+
+    #[test]
+    fn only_the_region_asked_for_is_sent() {
+        let px = |x, y, w, h| Part::Pixels { x, y, w, h };
+        let mv = |x, y, sx, sy| Part::Copy {
+            x,
+            y,
+            w: 10,
+            h: 10,
+            sx,
+            sy,
+        };
+        let area = (100, 100, 50, 50);
+        assert_eq!(
+            within(
+                vec![px(0, 0, 200, 200), px(0, 0, 100, 100), px(140, 90, 64, 20)],
+                area
+            ),
+            [px(100, 100, 50, 50), px(140, 100, 10, 10)]
+        );
+        // A move inside it stays a move...
+        assert_eq!(
+            within(vec![mv(100, 100, 120, 120)], area),
+            [mv(100, 100, 120, 120)]
+        );
+        // ...but one that comes from outside takes the others with it.
+        assert_eq!(
+            within(vec![mv(100, 100, 120, 120), mv(120, 120, 0, 0)], area),
+            [px(100, 100, 10, 10), px(120, 120, 10, 10)]
+        );
+        // The size and the pointer's shape are not in any region.
+        assert_eq!(
+            within(vec![Part::Resize { w: 9, h: 9 }], area),
+            [Part::Resize { w: 9, h: 9 }]
+        );
     }
 
     fn tile_of(px: &[u32], w: usize, h: usize) -> Vec<u8> {
@@ -2820,10 +3005,10 @@ mod tests {
         assert_eq!(be.cpixel(0x00AA_BBCC), Some([0xAA, 0xBB, 0xCC]));
         // Colour living in the top three bytes has no 3-byte little-endian form here.
         let high = PixFmt {
-            big_endian: false,
             rshift: 24,
             gshift: 16,
             bshift: 8,
+            ..PixFmt::default()
         };
         assert_eq!(high.cpixel(0x00AA_BBCC), None);
     }

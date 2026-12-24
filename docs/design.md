@@ -53,8 +53,8 @@ cost no new dependencies at all, since `windows-sys` was already here for the se
 Both ends force 32bpp little-endian with shifts 16/8/0, so a pixel is `0x00RRGGBB`.
 That is also exactly minifb's buffer layout *and* exactly what a Windows 32bpp `BI_RGB`
 DIB already contains, so there is no format-translation layer anywhere in the program.
-The server still composes on the way out using whatever shifts the client asked for, so
-an unusual client works too.
+The server still composes on the way out using whatever 8, 16 or 32-bit true colour
+layout the client asked for, so an unusual client works too. 8 and 16-bit ones get Raw.
 
 ## Threading
 

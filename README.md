@@ -96,7 +96,7 @@ All environment variables. There is no config file.
 | `VNC_USERNAME` | macOS account name. Only needed for a Mac. |
 | `VNC_BIND` | Server only. Where to listen; default `0.0.0.0:5900`. |
 | `VNC_VIEW_ONLY=1` | Watch without sending input. Also blocks clipboard writes. |
-| `VNC_TLS` | `offer` (default), `require` or `off`. On the client, `require` refuses to connect to a server that will not encrypt. |
+| `VNC_TLS` | `offer` (default), `require` or `off`. On the client, `require` refuses to connect to a server that will not encrypt. Remmina and other libvncclient viewers can't accept our self-signed certificate, so with `offer` they connect unencrypted (the server logs it). With `require` they can't connect at all. |
 | `VNC_STATE` | Where the two files below live. A path — `.` keeps them beside the executable — or `off` to write nothing at all. |
 | `VNC_ENCODING` | Client only. `raw`, `tight` or `zrle` to ask for exactly one. Answers "is it my decoder or the server?" |
 | `VNC_QUALITY` | Client only, `0`–`9`. Lets a Tight server send lossy JPEG, which is much smaller on a slow link. Unset means lossless. |
