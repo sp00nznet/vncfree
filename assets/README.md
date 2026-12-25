@@ -20,8 +20,7 @@ binary, so a higher number is quietly ignored.
 
 ## Redrawing them
 
-The masters came out of [asset-forge](https://github.com/sp00nznet/asset-forge)'s
-`txt2img` on a local ComfyUI, `zimage_turbo` at 1024x1024, then background removal and
+The masters are text-to-image renders on a local ComfyUI, `zimage_turbo` at 1024x1024, then background removal and
 downscaling. The prompt that produced these two:
 
 > chunky cartoon computer monitor mascot with a face, cool black sunglasses across the
